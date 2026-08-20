@@ -89,7 +89,7 @@ export function App() {
           </div>
 
           <div className="text-xs font-mono text-slate-500 text-center md:text-right">
-            Designed with <strong className="text-slate-300">Gintera</strong> Design System
+            <strong className="text-slate-300">PhotonBeam</strong> Optical Air-Gap Protocol
           </div>
         </div>
       </footer>

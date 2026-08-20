@@ -22,7 +22,7 @@ import {
   Image as ImageIcon,
 } from 'lucide-react';
 import type { StreamPacket, FileMetadata, SenderSettings } from '../types/transfer';
-import { sliceFileIntoPackets, formatBytes, formatDuration } from '../utils/chunker';
+import { sliceFileIntoPackets, serializePacket, formatBytes, formatDuration } from '../utils/chunker';
 import { crc32Hex } from '../utils/crc32';
 import { PRESET_FILES, type PresetItem } from '../utils/presets';
 import { StickerBadge } from './ui/StickerBadge';
@@ -41,15 +41,15 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
   const [metadata, setMetadata] = useState<FileMetadata | null>(null);
   const [packets, setPackets] = useState<StreamPacket[]>([]);
   const [currentFrame, setCurrentFrame] = useState<number>(0);
-  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [isPlaying, setIsPlaying] = useState<boolean>(true);
   const [isProcessingFile, setIsProcessingFile] = useState<boolean>(false);
   const [selectedPreset, setSelectedPreset] = useState<string | null>(null);
 
-  // Settings
+  // Optical stream settings (tuned for maximum scanner compatibility)
   const [settings, setSettings] = useState<SenderSettings>({
-    fps: 15,
-    chunkSize: 900,
-    ecLevel: 'M',
+    fps: 12, // 12 FPS is ideal for standard 30fps webcams
+    chunkSize: 350, // 350 bytes produces large, easily recognizable QR modules
+    ecLevel: 'L', // Level L (7%) gives largest module pixels
     loop: true,
     compress: true,
     highContrast: true,
@@ -69,7 +69,6 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
   const processFile = useCallback(
     async (fileToProcess: File | Blob, fileName: string) => {
       setIsProcessingFile(true);
-      setIsPlaying(false);
       try {
         const { packets: slicedPackets, metadata: meta } = await sliceFileIntoPackets(
           fileToProcess,
@@ -132,16 +131,16 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
     const packet = packets[currentFrame];
     if (!packet) return;
 
-    // Encode packet to JSON string
-    const jsonPayload = JSON.stringify(packet);
+    // Use ultra-compact serialized format
+    const payload = serializePacket(packet);
 
-    // Render fast QR onto canvas
+    // Render QR onto canvas with proper quiet zone margin
     QRCode.toCanvas(
       canvasRef.current,
-      jsonPayload,
+      payload,
       {
         errorCorrectionLevel: settings.ecLevel,
-        margin: 2,
+        margin: 4, // 4-module quiet zone is critical for webcam readers
         width: 320,
         color: {
           dark: '#000000',
@@ -155,7 +154,7 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
       }
     );
 
-    // Notify optical receiver loop if connected
+    // Notify optical receiver in loopback
     onPacketEmitted?.(packet);
   }, [currentFrame, packets, settings.ecLevel, onPacketEmitted]);
 
@@ -219,7 +218,7 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
 
   return (
     <div className={`w-full ${isCompact ? 'p-0' : 'space-y-6'}`}>
-      {/* Studio Header (Gintera Aesthetic) */}
+      {/* Studio Header */}
       {!isCompact && (
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
           <div>
@@ -233,7 +232,7 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
               </StickerBadge>
             </div>
             <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-              Slices binary payloads into base64 visual packets and streams via high-FPS QR bursts.
+              Streams compressed high-contrast visual packets readable by any webcam scanner.
             </p>
           </div>
 
@@ -418,7 +417,7 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
             </div>
 
             {/* QR Canvas Display */}
-            <div className="relative p-3 bg-white rounded-2xl shadow-2xl transition-transform">
+            <div className="relative p-3.5 bg-white rounded-2xl shadow-2xl transition-transform">
               <canvas
                 ref={canvasRef}
                 width={320}
@@ -525,7 +524,7 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
         </div>
       </div>
 
-      {/* Settings Drawer (Expandable) */}
+      {/* Settings Drawer */}
       <AnimatePresence>
         {showSettingsDrawer && (
           <motion.div
@@ -538,7 +537,7 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
               <h4 className="font-extrabold text-sm text-slate-900 flex items-center gap-2">
                 <Settings className="w-4 h-4 text-[#4353FF]" /> Optical Transmission Parameters
               </h4>
-              <span className="text-xs text-slate-400 font-mono">Dynamic Realtime Tuning</span>
+              <span className="text-xs text-slate-400 font-mono">Camera Optimization Settings</span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 text-xs font-mono">
@@ -551,13 +550,13 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
                 <input
                   type="range"
                   min={5}
-                  max={30}
+                  max={24}
                   step={1}
                   value={settings.fps}
                   onChange={(e) => setSettings({ ...settings, fps: Number(e.target.value) })}
                   className="w-full accent-[#4353FF]"
                 />
-                <p className="text-[10px] text-slate-400">12-18 FPS recommended for webcams</p>
+                <p className="text-[10px] text-slate-400">10-15 FPS recommended for webcams</p>
               </div>
 
               {/* Chunk Size */}
@@ -568,9 +567,9 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
                 </div>
                 <input
                   type="range"
-                  min={400}
-                  max={1500}
-                  step={100}
+                  min={200}
+                  max={800}
+                  step={50}
                   value={settings.chunkSize}
                   onChange={(e) => {
                     const newChunkSize = Number(e.target.value);
@@ -581,7 +580,7 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
                   }}
                   className="w-full accent-[#4353FF]"
                 />
-                <p className="text-[10px] text-slate-400">Smaller chunks = faster optical lock</p>
+                <p className="text-[10px] text-slate-400">250-400 B = fastest optical scan</p>
               </div>
 
               {/* Error Correction Level */}
@@ -602,7 +601,7 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
                     </button>
                   ))}
                 </div>
-                <p className="text-[10px] text-slate-400">M = 15% recovery redundancy</p>
+                <p className="text-[10px] text-slate-400">Level L = biggest QR pixels</p>
               </div>
 
               {/* Loop & Compression */}
@@ -635,7 +634,7 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
         )}
       </AnimatePresence>
 
-      {/* Packet Raw JSON Inspector (Expandable) */}
+      {/* Packet Raw Inspector */}
       <AnimatePresence>
         {showPacketInspector && currentPacket && (
           <motion.div
@@ -645,11 +644,11 @@ export const SenderEngine: React.FC<SenderEngineProps> = ({
             className="p-4 rounded-2xl bg-[#0E0E10] border border-[#27272A] text-slate-300 font-mono text-xs overflow-x-auto"
           >
             <div className="flex items-center justify-between pb-2 mb-2 border-b border-[#27272A] text-slate-400">
-              <span className="font-bold text-[#4353FF]">PACKET PAYLOAD SCHEMA INSPECTOR</span>
+              <span className="font-bold text-[#4353FF]">OPTICAL PACKET PAYLOAD</span>
               <span>Frame #{currentFrame + 1}</span>
             </div>
-            <pre className="text-[11px] text-emerald-400">
-              {JSON.stringify(currentPacket, null, 2)}
+            <pre className="text-[11px] text-cyan-400 whitespace-pre-wrap break-all">
+              {serializePacket(currentPacket)}
             </pre>
           </motion.div>
         )}

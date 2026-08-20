@@ -12,9 +12,10 @@ import {
   Volume2,
   VolumeX,
   Sparkles,
+  Scan,
 } from 'lucide-react';
 import type { StreamPacket, CompletedTransfer, ReceiverMetrics } from '../types/transfer';
-import { reassemblePacketsIntoBlob, formatBytes, formatDuration } from '../utils/chunker';
+import { deserializePacket, reassemblePacketsIntoBlob, formatBytes, formatDuration } from '../utils/chunker';
 import { PacketMatrix } from './ui/PacketMatrix';
 import { StickerBadge } from './ui/StickerBadge';
 import { ProgressRing } from './ui/ProgressRing';
@@ -34,8 +35,8 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
   const [hasCameraPermission, setHasCameraPermission] = useState<boolean | null>(null);
   const [cameraDevices, setCameraDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
-  const [isScanning] = useState<boolean>(true);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [lastQrDetected, setLastQrDetected] = useState<boolean>(false);
 
   // Packet Collection & State
   const [_packetsMap, setPacketsMap] = useState<Map<number, StreamPacket>>(new Map());
@@ -65,100 +66,121 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
   const [completedTransfer, setCompletedTransfer] = useState<CompletedTransfer | null>(null);
   const [showPreviewModal, setShowPreviewModal] = useState<boolean>(false);
 
-  // Optical Loopback mode
-  const [loopbackMode, setLoopbackMode] = useState<boolean>(false);
+  // Optical Loopback mode (default true in Split View or when directPacketStream is available)
+  const [loopbackMode, setLoopbackMode] = useState<boolean>(Boolean(directPacketStream));
 
-  // Refs
+  // Refs for zero-restart continuous camera loop
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const scanCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const animationFrameRef = useRef<number | null>(null);
+
+  // State refs so the scanning loop doesn't restart when state updates
+  const packetsMapRef = useRef<Map<number, StreamPacket>>(new Map());
+  const receivedIndicesRef = useRef<Set<number>>(new Set());
+  const currentTransferIdRef = useRef<string | null>(null);
+  const totalExpectedRef = useRef<number>(0);
+  const isCompletedRef = useRef<boolean>(false);
+
   const scanStatsRef = useRef({
     framesScanned: 0,
     lastFpsCalculationTime: performance.now(),
-    bytesReceivedSinceLastCalc: 0,
     startTime: 0,
+    duplicateCount: 0,
   });
 
-  // Handle incoming parsed packet
+  // Ingestion handler using persistent refs
   const handleIngestPacket = useCallback((packet: StreamPacket) => {
-    // If a new transfer ID is detected, reset map
-    setCurrentTransferId((prevId) => {
-      if (prevId && prevId !== packet.id) {
-        setPacketsMap(new Map());
-        setReceivedIndices(new Set());
-        scanStatsRef.current.startTime = performance.now();
-      }
-      return packet.id;
-    });
+    if (!packet || packet.i === undefined || packet.tot === undefined) return;
 
+    // Reset if a new transfer ID is encountered
+    if (currentTransferIdRef.current && currentTransferIdRef.current !== packet.id) {
+      packetsMapRef.current = new Map();
+      receivedIndicesRef.current = new Set();
+      isCompletedRef.current = false;
+      scanStatsRef.current.startTime = performance.now();
+      scanStatsRef.current.duplicateCount = 0;
+      setPacketsMap(new Map());
+      setReceivedIndices(new Set());
+      setCompletedTransfer(null);
+    }
+
+    currentTransferIdRef.current = packet.id;
+    setCurrentTransferId(packet.id);
+    totalExpectedRef.current = packet.tot;
+    setTotalExpected(packet.tot);
     setCurrentFileName(packet.n);
     setCurrentFileType(packet.t);
     setCurrentFileSize(packet.s);
-    setTotalExpected(packet.tot);
     setLastScannedIndex(packet.i);
 
-    setReceivedIndices((prevSet) => {
-      if (prevSet.has(packet.i)) {
-        setMetrics((m) => ({ ...m, duplicateCount: m.duplicateCount + 1 }));
-        return prevSet;
+    if (scanStatsRef.current.startTime === 0) {
+      scanStatsRef.current.startTime = performance.now();
+    }
+
+    // Check if duplicate
+    if (receivedIndicesRef.current.has(packet.i)) {
+      scanStatsRef.current.duplicateCount++;
+      return;
+    }
+
+    // Add packet
+    receivedIndicesRef.current.add(packet.i);
+    packetsMapRef.current.set(packet.i, packet);
+
+    // Sync state
+    setReceivedIndices(new Set(receivedIndicesRef.current));
+    setPacketsMap(new Map(packetsMapRef.current));
+
+    // Audio feedback
+    const progressRatio = receivedIndicesRef.current.size / packet.tot;
+    soundManager.playPacketTick(progressRatio);
+
+    // Check if 100% complete
+    if (receivedIndicesRef.current.size === packet.tot && !isCompletedRef.current) {
+      isCompletedRef.current = true;
+      try {
+        const { blob } = reassemblePacketsIntoBlob(
+          packetsMapRef.current,
+          packet.tot,
+          packet.t
+        );
+
+        const durationSec = Math.max(0.5, (performance.now() - scanStatsRef.current.startTime) / 1000);
+        const avgSpeed = durationSec > 0 ? (packet.s / 1024) / durationSec : 0;
+        const url = URL.createObjectURL(blob);
+
+        const finished: CompletedTransfer = {
+          id: packet.id,
+          name: packet.n,
+          type: packet.t,
+          size: packet.s,
+          totalChunks: packet.tot,
+          blob,
+          url,
+          durationSeconds: durationSec,
+          averageSpeedKBps: avgSpeed,
+          completedAt: new Date(),
+        };
+
+        setCompletedTransfer(finished);
+        setShowPreviewModal(true);
+      } catch (err) {
+        console.error('Failed to reassemble packets', err);
       }
-
-      const nextSet = new Set(prevSet);
-      nextSet.add(packet.i);
-
-      // Add to packets map
-      setPacketsMap((prevMap) => {
-        const nextMap = new Map(prevMap);
-        nextMap.set(packet.i, packet);
-
-        // Check if all chunks are captured
-        if (nextSet.size === packet.tot && packet.tot > 0) {
-          try {
-            const { blob } = reassemblePacketsIntoBlob(
-              nextMap,
-              packet.tot,
-              packet.t
-            );
-
-            const durationSec = (performance.now() - (scanStatsRef.current.startTime || performance.now())) / 1000;
-            const avgSpeed = durationSec > 0 ? (packet.s / 1024) / durationSec : 0;
-            const url = URL.createObjectURL(blob);
-
-            const finished: CompletedTransfer = {
-              id: packet.id,
-              name: packet.n,
-              type: packet.t,
-              size: packet.s,
-              totalChunks: packet.tot,
-              blob,
-              url,
-              durationSeconds: Math.max(0.5, durationSec),
-              averageSpeedKBps: avgSpeed,
-              completedAt: new Date(),
-            };
-
-            setCompletedTransfer(finished);
-            setShowPreviewModal(true);
-          } catch (err) {
-            console.error('Reassembly error', err);
-          }
-        }
-
-        return nextMap;
-      });
-
-      // Sound blip on new packet
-      const progressRatio = nextSet.size / packet.tot;
-      soundManager.playPacketTick(progressRatio);
-
-      return nextSet;
-    });
+    }
   }, []);
 
-  // Optical loopback receiver (when connected side-by-side or in demo)
+  // Sync ref for callback in loop
+  const ingestRef = useRef(handleIngestPacket);
   useEffect(() => {
-    if (loopbackMode && directPacketStream) {
+    ingestRef.current = handleIngestPacket;
+  }, [handleIngestPacket]);
+
+  // Handle direct packet stream (for Split Studio or Loopback)
+  useEffect(() => {
+    if ((loopbackMode || directPacketStream) && directPacketStream) {
       handleIngestPacket(directPacketStream);
     }
   }, [loopbackMode, directPacketStream, handleIngestPacket]);
@@ -174,8 +196,8 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
         video: {
           deviceId: deviceId ? { exact: deviceId } : undefined,
           facingMode: deviceId ? undefined : 'environment',
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 1280, min: 640 },
+          height: { ideal: 720, min: 480 },
         },
       };
 
@@ -189,15 +211,12 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
 
       setHasCameraPermission(true);
 
-      // Enumerate camera devices
       const devices = await navigator.mediaDevices.enumerateDevices();
       const videoInputs = devices.filter((d) => d.kind === 'videoinput');
       setCameraDevices(videoInputs);
       if (!selectedDeviceId && videoInputs[0]) {
         setSelectedDeviceId(videoInputs[0].deviceId);
       }
-
-      scanStatsRef.current.startTime = performance.now();
     } catch (err) {
       console.warn('Camera access error', err);
       setHasCameraPermission(false);
@@ -212,7 +231,7 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
     }
   };
 
-  // Initialize camera on mount
+  // Mount camera
   useEffect(() => {
     startCamera();
     return () => {
@@ -223,9 +242,9 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
     };
   }, []);
 
-  // Real-time video frame scanner loop (using jsQR)
+  // Continuous real-time video scanner loop (never cancels on state updates!)
   useEffect(() => {
-    if (!isScanning || hasCameraPermission !== true) return;
+    if (hasCameraPermission !== true) return;
 
     if (!scanCanvasRef.current) {
       scanCanvasRef.current = document.createElement('canvas');
@@ -233,46 +252,83 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
     const canvas = scanCanvasRef.current;
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
-    let isScanningFrame = false;
+    let isScanning = true;
 
     const scanFrame = () => {
+      if (!isScanning) return;
+
       const video = videoRef.current;
-      if (video && video.readyState === video.HAVE_ENOUGH_DATA && ctx && !isScanningFrame) {
-        isScanningFrame = true;
+      const overlayCanvas = overlayCanvasRef.current;
+      const overlayCtx = overlayCanvas?.getContext('2d');
 
-        // Subsample for fast processing
-        const scanWidth = Math.min(video.videoWidth, 640);
-        const scanHeight = Math.min(video.videoHeight, 480);
+      if (video && video.readyState === video.HAVE_ENOUGH_DATA && ctx) {
+        const width = video.videoWidth;
+        const height = video.videoHeight;
 
-        if (canvas.width !== scanWidth || canvas.height !== scanHeight) {
-          canvas.width = scanWidth;
-          canvas.height = scanHeight;
-        }
-
-        ctx.drawImage(video, 0, 0, scanWidth, scanHeight);
-        const imageData = ctx.getImageData(0, 0, scanWidth, scanHeight);
-
-        // Decode QR
-        const qrCode = jsQR(imageData.data, imageData.width, imageData.height, {
-          inversionAttempts: 'dontInvert',
-        });
-
-        if (qrCode && qrCode.data) {
-          try {
-            const parsed = JSON.parse(qrCode.data) as StreamPacket;
-            if (parsed.v === 1 && parsed.id && parsed.d !== undefined) {
-              handleIngestPacket(parsed);
-            }
-          } catch {
-            // Not a valid photon packet
+        if (width > 0 && height > 0) {
+          if (canvas.width !== width || canvas.height !== height) {
+            canvas.width = width;
+            canvas.height = height;
           }
-        }
 
-        scanStatsRef.current.framesScanned++;
-        isScanningFrame = false;
+          if (overlayCanvas && (overlayCanvas.width !== width || overlayCanvas.height !== height)) {
+            overlayCanvas.width = width;
+            overlayCanvas.height = height;
+          }
+
+          // Clear overlay canvas
+          if (overlayCtx) {
+            overlayCtx.clearRect(0, 0, width, height);
+          }
+
+          // Draw video onto scanner canvas
+          ctx.drawImage(video, 0, 0, width, height);
+          const imageData = ctx.getImageData(0, 0, width, height);
+
+          // Real-time jsQR decode with both inversion attempts
+          const qrCode = jsQR(imageData.data, imageData.width, imageData.height, {
+            inversionAttempts: 'attemptBoth',
+          });
+
+          if (qrCode && qrCode.data) {
+            setLastQrDetected(true);
+
+            // Draw bounding box on overlay canvas
+            if (overlayCtx && qrCode.location) {
+              const loc = qrCode.location;
+              overlayCtx.strokeStyle = '#06B6D4';
+              overlayCtx.lineWidth = 4;
+              overlayCtx.beginPath();
+              overlayCtx.moveTo(loc.topLeftCorner.x, loc.topLeftCorner.y);
+              overlayCtx.lineTo(loc.topRightCorner.x, loc.topRightCorner.y);
+              overlayCtx.lineTo(loc.bottomRightCorner.x, loc.bottomRightCorner.y);
+              overlayCtx.lineTo(loc.bottomLeftCorner.x, loc.bottomLeftCorner.y);
+              overlayCtx.closePath();
+              overlayCtx.stroke();
+
+              // Glowing corner nodes
+              overlayCtx.fillStyle = '#10B981';
+              [loc.topLeftCorner, loc.topRightCorner, loc.bottomRightCorner, loc.bottomLeftCorner].forEach((pt) => {
+                overlayCtx.beginPath();
+                overlayCtx.arc(pt.x, pt.y, 6, 0, Math.PI * 2);
+                overlayCtx.fill();
+              });
+            }
+
+            // Deserialize packet payload
+            const parsed = deserializePacket(qrCode.data);
+            if (parsed && parsed.d !== undefined) {
+              ingestRef.current(parsed);
+            }
+          } else {
+            setLastQrDetected(false);
+          }
+
+          scanStatsRef.current.framesScanned++;
+        }
       }
 
-      // Calculate FPS and telemetry every 1 second
+      // Telemetry update every 1 second
       const now = performance.now();
       if (now - scanStatsRef.current.lastFpsCalculationTime >= 1000) {
         const elapsed = (now - scanStatsRef.current.lastFpsCalculationTime) / 1000;
@@ -280,29 +336,29 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
         scanStatsRef.current.framesScanned = 0;
         scanStatsRef.current.lastFpsCalculationTime = now;
 
-        setMetrics((prev) => {
-          const totalReceived = receivedIndices.size;
-          const pct = totalExpected > 0 ? (totalReceived / totalExpected) * 100 : 0;
-          const missing: number[] = [];
-          for (let i = 0; i < totalExpected; i++) {
-            if (!receivedIndices.has(i)) missing.push(i);
-          }
+        const totalReceived = receivedIndicesRef.current.size;
+        const totalExp = totalExpectedRef.current;
+        const pct = totalExp > 0 ? (totalReceived / totalExp) * 100 : 0;
+        const missing: number[] = [];
+        for (let i = 0; i < totalExp; i++) {
+          if (!receivedIndicesRef.current.has(i)) missing.push(i);
+        }
 
-          const elapsedTotal = scanStatsRef.current.startTime > 0 ? (now - scanStatsRef.current.startTime) / 1000 : 0;
-          const currentSpeed = elapsedTotal > 0 ? ((totalReceived * 900) / 1024) / elapsedTotal : 0;
-          const eta = currentSpeed > 0 && missing.length > 0 ? (missing.length * 900) / 1024 / currentSpeed : null;
+        const elapsedTotal = scanStatsRef.current.startTime > 0 ? (now - scanStatsRef.current.startTime) / 1000 : 0;
+        const currentSpeed = elapsedTotal > 0 ? ((totalReceived * 350) / 1024) / elapsedTotal : 0;
+        const eta = currentSpeed > 0 && missing.length > 0 ? (missing.length * 350) / 1024 / currentSpeed : null;
 
-          return {
-            ...prev,
-            fpsDetected: currentFps,
-            speedKBps: currentSpeed,
-            packetsReceivedCount: totalReceived,
-            totalExpectedPackets: totalExpected,
-            missingIndices: missing,
-            elapsedSeconds: elapsedTotal,
-            etaSeconds: eta,
-            completionPercentage: pct,
-          };
+        setMetrics({
+          fpsDetected: currentFps,
+          speedKBps: currentSpeed,
+          packetsReceivedCount: totalReceived,
+          totalExpectedPackets: totalExp,
+          missingIndices: missing,
+          duplicateCount: scanStatsRef.current.duplicateCount,
+          corruptedCount: 0,
+          elapsedSeconds: elapsedTotal,
+          etaSeconds: eta,
+          completionPercentage: pct,
         });
       }
 
@@ -312,14 +368,23 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
     animationFrameRef.current = requestAnimationFrame(scanFrame);
 
     return () => {
+      isScanning = false;
       if (animationFrameRef.current) {
         cancelAnimationFrame(animationFrameRef.current);
       }
     };
-  }, [isScanning, hasCameraPermission, totalExpected, receivedIndices, handleIngestPacket]);
+  }, [hasCameraPermission]);
 
   // Reset receiver buffer
   const handleReset = () => {
+    packetsMapRef.current = new Map();
+    receivedIndicesRef.current = new Set();
+    currentTransferIdRef.current = null;
+    totalExpectedRef.current = 0;
+    isCompletedRef.current = false;
+    scanStatsRef.current.startTime = 0;
+    scanStatsRef.current.duplicateCount = 0;
+
     setPacketsMap(new Map());
     setReceivedIndices(new Set());
     setCurrentTransferId(null);
@@ -327,7 +392,7 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
     setCurrentFileName('');
     setLastScannedIndex(null);
     setCompletedTransfer(null);
-    scanStatsRef.current.startTime = performance.now();
+
     setMetrics({
       fpsDetected: 0,
       speedKBps: 0,
@@ -347,7 +412,7 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
 
   return (
     <div className={`w-full ${isCompact ? 'p-0' : 'space-y-6'}`}>
-      {/* Cockpit Header (Dark Theme Gintera Style) */}
+      {/* Cockpit Header */}
       {!isCompact && (
         <div className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-[#27272A]">
           <div>
@@ -357,11 +422,11 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
                 Webcam Optical Receiver Cockpit
               </h2>
               <StickerBadge variant="cyan" tilt="left">
-                RX Scanner
+                RX Active
               </StickerBadge>
             </div>
             <p className="text-xs sm:text-sm text-slate-400 mt-0.5">
-              Live camera feed captures QR packets, tracks matrix integrity, and reconstructs binary files.
+              Continuous optical frame scanner reconstructs streams into complete files.
             </p>
           </div>
 
@@ -422,18 +487,24 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
                   className="w-full h-full object-cover"
                 />
 
+                {/* Detected QR Overlay Canvas */}
+                <canvas
+                  ref={overlayCanvasRef}
+                  className="absolute inset-0 w-full h-full pointer-events-none z-10"
+                />
+
                 {/* Animated Laser Scanning Line */}
-                <div className="absolute inset-x-0 h-1 bg-gradient-to-r from-transparent via-cyan-400 to-transparent shadow-[0_0_15px_#22d3ee] animate-laser pointer-events-none" />
+                <div className="absolute inset-x-0 h-1 bg-gradient-to-r from-transparent via-cyan-400 to-transparent shadow-[0_0_15px_#22d3ee] animate-laser pointer-events-none z-20" />
 
                 {/* Targeting HUD Reticle */}
-                <div className="absolute inset-8 sm:inset-12 border border-cyan-500/40 rounded-2xl pointer-events-none flex flex-col justify-between p-3">
+                <div className="absolute inset-8 sm:inset-12 border border-cyan-500/30 rounded-2xl pointer-events-none flex flex-col justify-between p-3 z-20">
                   <div className="flex justify-between">
                     <div className="w-6 h-6 border-t-2 border-l-2 border-cyan-400" />
                     <div className="w-6 h-6 border-t-2 border-r-2 border-cyan-400" />
                   </div>
 
                   <div className="self-center flex items-center justify-center">
-                    <div className="w-12 h-12 rounded-full border border-dashed border-cyan-400/50 animate-spin" />
+                    <div className={`w-12 h-12 rounded-full border border-dashed ${lastQrDetected ? 'border-emerald-400 scale-125' : 'border-cyan-400/50 animate-spin'} transition-all duration-150`} />
                   </div>
 
                   <div className="flex justify-between">
@@ -442,16 +513,24 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
                   </div>
                 </div>
 
-                {/* Live Scanner Telemetry Badge on Camera */}
-                <div className="absolute top-3 left-3 bg-black/70 backdrop-blur-md px-3 py-1 rounded-full border border-white/10 text-[11px] font-mono text-white flex items-center gap-2">
+                {/* Live Scanner Telemetry Badge */}
+                <div className="absolute top-3 left-3 bg-black/75 backdrop-blur-md px-3 py-1 rounded-full border border-white/15 text-[11px] font-mono text-white flex items-center gap-2 z-30">
                   <span className="w-2 h-2 rounded-full bg-cyan-400 animate-ping" />
-                  <span>CAM: {metrics.fpsDetected} SCAN/S</span>
+                  <span>SCANNER: {metrics.fpsDetected} FPS</span>
                 </div>
 
+                {/* QR Lock Status Indicator */}
+                {lastQrDetected && (
+                  <div className="absolute top-3 right-3 bg-emerald-950/80 backdrop-blur-md px-3 py-1 rounded-full border border-emerald-500/50 text-[11px] font-mono text-emerald-300 font-bold flex items-center gap-1.5 z-30 animate-pulse">
+                    <Scan className="w-3.5 h-3.5" />
+                    <span>OPTICAL LOCK ON</span>
+                  </div>
+                )}
+
                 {lastScannedIndex !== null && (
-                  <div className="absolute bottom-3 left-3 bg-black/70 backdrop-blur-md px-3 py-1 rounded-full border border-emerald-500/40 text-[11px] font-mono text-emerald-400 flex items-center gap-1.5">
+                  <div className="absolute bottom-3 left-3 bg-black/75 backdrop-blur-md px-3 py-1 rounded-full border border-emerald-500/40 text-[11px] font-mono text-emerald-400 flex items-center gap-1.5 z-30">
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>LOCKED FRAME #{lastScannedIndex + 1}</span>
+                    <span>CAPTURED FRAME #{lastScannedIndex + 1}</span>
                   </div>
                 )}
               </div>
@@ -460,7 +539,7 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
                 <CameraOff className="w-12 h-12 text-rose-500 mx-auto" />
                 <h4 className="font-bold text-white text-base">Camera Access Blocked / Unavailable</h4>
                 <p className="text-xs text-slate-400 max-w-sm mx-auto">
-                  Grant camera permissions in your browser or enable <strong className="text-cyan-400">Loopback Mode</strong> above to test optical transfer directly!
+                  Grant camera permissions in your browser or enable <strong className="text-cyan-400">Loopback Mode</strong> to test optical transfer directly!
                 </p>
                 <div className="flex justify-center gap-3 pt-2">
                   <button
@@ -488,7 +567,7 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
             {cameraDevices.length > 1 && (
               <div className="w-full px-4 py-2.5 bg-[#121216] border-t border-[#27272A] flex items-center justify-between text-xs font-mono">
                 <span className="text-slate-400 flex items-center gap-1.5">
-                  <Camera className="w-3.5 h-3.5 text-cyan-400" /> Switch Sensor:
+                  <Camera className="w-3.5 h-3.5 text-cyan-400" /> Switch Camera:
                 </span>
                 <select
                   value={selectedDeviceId}
@@ -591,7 +670,7 @@ export const ReceiverEngine: React.FC<ReceiverEngineProps> = ({
           <div className="grid grid-cols-2 gap-3 font-mono text-xs">
             <div className="p-3.5 rounded-2xl bg-[#141418] border border-[#27272A]">
               <span className="text-slate-400 text-[10px] uppercase flex items-center gap-1">
-                <Zap className="w-3 h-3 text-cyan-400" /> Optical Rate
+                <Zap className="w-3 h-3 text-cyan-400" /> Scanner Speed
               </span>
               <p className="text-base font-extrabold text-cyan-400 mt-1">
                 {metrics.fpsDetected} FPS

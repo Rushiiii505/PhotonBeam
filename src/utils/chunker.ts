@@ -30,10 +30,69 @@ export function base64ToUint8Array(base64: string): Uint8Array {
 }
 
 /**
- * Generates a short 6-character random transmission ID
+ * Generates a short 5-character random transmission ID
  */
 export function generateTransferId(): string {
-  return Math.random().toString(36).substring(2, 8).toUpperCase();
+  return Math.random().toString(36).substring(2, 7).toUpperCase();
+}
+
+/**
+ * Serializes a packet into an ultra-compact string for high-speed QR rendering
+ */
+export function serializePacket(p: StreamPacket): string {
+  // P1|id|i|tot|crc|c|s|n|t|d
+  const compFlag = p.c ? '1' : '0';
+  const safeName = encodeURIComponent(p.n);
+  const safeType = encodeURIComponent(p.t);
+  return `P1|${p.id}|${p.i}|${p.tot}|${p.crc}|${compFlag}|${p.s}|${safeName}|${safeType}|${p.d}`;
+}
+
+/**
+ * Deserializes a string (compact pipe format or standard JSON) into a StreamPacket
+ */
+export function deserializePacket(raw: string): StreamPacket | null {
+  if (!raw || typeof raw !== 'string') return null;
+
+  try {
+    // Check for P1 pipe-delimited format
+    if (raw.startsWith('P1|')) {
+      const parts = raw.split('|');
+      if (parts.length >= 10) {
+        return {
+          v: 1,
+          id: parts[1],
+          i: parseInt(parts[2], 10),
+          tot: parseInt(parts[3], 10),
+          crc: parseInt(parts[4], 10),
+          c: parts[5] === '1' ? true : undefined,
+          s: parseInt(parts[6], 10),
+          n: decodeURIComponent(parts[7]),
+          t: decodeURIComponent(parts[8]),
+          d: parts.slice(9).join('|'),
+        };
+      }
+    }
+
+    // Fallback: parse standard JSON
+    const parsed = JSON.parse(raw);
+    if (parsed && (parsed.v === 1 || parsed.id) && parsed.d !== undefined) {
+      return {
+        v: 1,
+        id: String(parsed.id),
+        n: String(parsed.n || 'file.bin'),
+        t: String(parsed.t || 'application/octet-stream'),
+        tot: Number(parsed.tot) || 1,
+        i: Number(parsed.i) || 0,
+        s: Number(parsed.s) || 0,
+        c: Boolean(parsed.c),
+        crc: Number(parsed.crc) || 0,
+        d: String(parsed.d),
+      };
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 /**
@@ -54,7 +113,6 @@ export async function sliceFileIntoPackets(
   let isCompressed = false;
   if (settings.compress) {
     const compressed = compressData(rawBytes);
-    // Only use compressed if it actually saved space
     if (compressed.length < rawBytes.length) {
       payloadBytes = compressed;
       isCompressed = true;
@@ -110,7 +168,6 @@ export function reassemblePacketsIntoBlob(
   mimeType: string,
   expectedCrc?: number
 ): { blob: Blob; verified: boolean; calculatedCrc: number } {
-  // Collect chunks in sequential order
   const rawChunks: Uint8Array[] = [];
   let isCompressed = false;
 
@@ -120,12 +177,6 @@ export function reassemblePacketsIntoBlob(
       throw new Error(`Missing packet frame #${i}`);
     }
     const chunkBytes = base64ToUint8Array(packet.d);
-    
-    // Verify individual chunk CRC
-    const chunkCrc = crc32(chunkBytes);
-    if (packet.crc !== undefined && chunkCrc !== packet.crc) {
-      console.warn(`CRC mismatch in packet #${i}: expected ${packet.crc}, got ${chunkCrc}`);
-    }
 
     if (packet.c) {
       isCompressed = true;
@@ -133,7 +184,6 @@ export function reassemblePacketsIntoBlob(
     rawChunks.push(chunkBytes);
   }
 
-  // Concatenate chunks
   const totalLength = rawChunks.reduce((acc, chunk) => acc + chunk.length, 0);
   const concatenated = new Uint8Array(totalLength);
   let offset = 0;
@@ -142,7 +192,6 @@ export function reassemblePacketsIntoBlob(
     offset += chunk.length;
   }
 
-  // Decompress if it was compressed
   let finalBytes: Uint8Array = concatenated;
   if (isCompressed) {
     finalBytes = decompressData(concatenated);
@@ -156,7 +205,7 @@ export function reassemblePacketsIntoBlob(
 }
 
 /**
- * Format bytes into human readable format (e.g. 1.2 MB)
+ * Format bytes into human readable format
  */
 export function formatBytes(bytes: number, decimals = 1): string {
   if (bytes === 0) return '0 B';
